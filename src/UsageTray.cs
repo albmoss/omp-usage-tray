@@ -1,6 +1,6 @@
 // Taskbar widget for omp provider usage limits.
-// Data comes from usage.tsv, written by the omp extension in extension/usage-tray.ts.
-// Lifetime: every omp process registers sessions/<pid>; the widget exits once all of them are gone.
+// Data comes from `omp usage --json`, run by the widget once a minute and cached in usage.tsv.
+// Lifetime: starts at Windows sign-in (Run key set by install.cmd) and runs until Quit.
 // Shows remaining quota as bracket gauges (left arc 5h, right arc 7d) around each provider's mark: a strip
 // embedded in the taskbar next to the tray, plus a tray icon.
 // Builds with the C# 5 compiler bundled in .NET Framework 4.x (see install.cmd).
@@ -16,7 +16,9 @@ using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
+using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -132,19 +134,21 @@ namespace OmpUsageTray
             return Color.FromArgb(154, 160, 166);
         }
 
-        /// <summary>Returns null when the file is missing or mid-replace.</summary>
+        /// <summary>Returns null when the file is missing or unreadable.</summary>
         public static Snapshot Load(string file)
         {
-            string text;
             try
             {
                 using (var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                 using (var reader = new StreamReader(stream, Encoding.UTF8))
-                    text = reader.ReadToEnd();
+                    return Parse(reader.ReadToEnd());
             }
             catch (IOException) { return null; }
             catch (UnauthorizedAccessException) { return null; }
+        }
 
+        public static Snapshot Parse(string text)
+        {
             var snap = new Snapshot();
             ProviderGroup current = null;
             foreach (string raw in text.Split('\n'))
@@ -177,6 +181,192 @@ namespace OmpUsageTray
                 }
             }
             return snap;
+        }
+    }
+
+    /// <summary>Runs `omp usage --json` (omp's cached reports, refreshed by omp when stale) and turns them into usage.tsv text.</summary>
+    static class UsageFeed
+    {
+        const double HourMs = 3600000, DayMs = 86400000;
+
+        /// <summary>Display name and brand color; "mono" follows the theme (white on dark, black on light).</summary>
+        static readonly Dictionary<string, string[]> Providers = new Dictionary<string, string[]>
+        {
+            { "anthropic", new[] { "Claude", "#D97757" } },
+            { "openai-codex", new[] { "Codex", "mono" } },
+            { "google-antigravity", new[] { "Antigravity", "#4285F4" } },
+            { "google-gemini-cli", new[] { "Gemini CLI", "#8E75F2" } },
+            { "github-copilot", new[] { "Copilot", "#A371F7" } },
+        };
+        /// <summary>Unknown providers get a stable color from this palette, keyed by provider id.</summary>
+        static readonly string[] FallbackPalette = { "#E3B341", "#DB61A2", "#56D4DD", "#7EE787", "#F0883E", "#A5D6FF" };
+
+        sealed class Row
+        {
+            public string Pool, Window;
+            public double Pct;
+            public long ResetsAt, Duration;
+        }
+
+        /// <summary>Null when omp is missing, hangs, fails, or reports nothing.</summary>
+        public static string Fetch()
+        {
+            var info = new ProcessStartInfo("omp.exe", "usage --json")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                StandardOutputEncoding = new UTF8Encoding(false),
+            };
+            string json;
+            try
+            {
+                using (Process omp = Process.Start(info))
+                {
+                    var read = omp.StandardOutput.ReadToEndAsync();
+                    if (!read.Wait(60000))
+                    {
+                        try { omp.Kill(); }
+                        catch (InvalidOperationException) { }
+                        catch (System.ComponentModel.Win32Exception) { }
+                        return null;
+                    }
+                    json = read.Result;
+                }
+            }
+            catch (System.ComponentModel.Win32Exception) { return null; }
+            catch (InvalidOperationException) { return null; }
+            catch (IOException) { return null; }
+
+            object[] reports;
+            try { reports = Get(new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.DeserializeObject(json), "reports") as object[]; }
+            catch (ArgumentException) { return null; }
+            catch (InvalidOperationException) { return null; }
+            return reports != null && reports.Length > 0 ? Serialize(reports, Snapshot.Now()) : null;
+        }
+
+        static object Get(object node, string key)
+        {
+            var map = node as Dictionary<string, object>;
+            object value;
+            return map != null && map.TryGetValue(key, out value) ? value : null;
+        }
+
+        static double? Num(object value)
+        {
+            if (value is int || value is long || value is decimal || value is double) return Convert.ToDouble(value, CultureInfo.InvariantCulture);
+            return null;
+        }
+
+        static string Str(object value)
+        {
+            return value as string;
+        }
+
+        static string Clean(string value)
+        {
+            return Regex.Replace(value, "[\t\r\n]+", " ").Trim();
+        }
+
+        static long Round(double value)
+        {
+            return (long)Math.Round(value, MidpointRounding.AwayFromZero);
+        }
+
+        static string[] Style(string provider)
+        {
+            string[] known;
+            if (Providers.TryGetValue(provider, out known)) return known;
+            uint hash = 0;
+            foreach (char ch in provider) hash = unchecked(hash * 31 + ch);
+            string name = Regex.Replace(Regex.Replace(provider, "[-_]+", " "), @"\b\w", m => m.Value.ToUpperInvariant(), RegexOptions.ECMAScript);
+            return new[] { name, FallbackPalette[hash % (uint)FallbackPalette.Length] };
+        }
+
+        static double? UsedPercent(object limit)
+        {
+            object amount = Get(limit, "amount");
+            double? fraction = Num(Get(amount, "usedFraction"));
+            if (fraction.HasValue) return fraction * 100;
+            double? used = Num(Get(amount, "used")), max = Num(Get(amount, "limit"));
+            if (used.HasValue && max > 0) return used / max * 100;
+            return null;
+        }
+
+        static string WindowLabel(object limit)
+        {
+            object window = Get(limit, "window");
+            double duration = Num(Get(window, "durationMs")) ?? 0;
+            if (duration != 0 && duration % DayMs == 0) return (duration / DayMs).ToString(CultureInfo.InvariantCulture) + "d";
+            if (duration >= HourMs) return Round(duration / HourMs) + "h";
+            return Str(Get(window, "id")) ?? Str(Get(Get(limit, "scope"), "windowId")) ?? "";
+        }
+
+        /// <summary>Quota pool a limit belongs to: "Gemini", "Claude+GPT", "gpt-reserve"; "" when the label only restates the window.</summary>
+        static string PoolName(object limit)
+        {
+            string label = Regex.Replace(Str(Get(limit, "label")) ?? "", @"\(shared\)", "", RegexOptions.IgnoreCase);
+            label = Regex.Replace(label, @"\s*&\s*", "+").Trim();
+            string model = Str(Get(Get(limit, "scope"), "modelId"));
+            return Clean(model ?? (Regex.IsMatch(label, @"\b(hours?|days?|week(ly)?)\b", RegexOptions.IgnoreCase) ? "" : label));
+        }
+
+        public static string Serialize(object[] reports, long now)
+        {
+            long fetched = now;
+            foreach (object report in reports)
+            {
+                double? at = Num(Get(report, "fetchedAt"));
+                if (at.HasValue) fetched = Math.Min(fetched, Round(at.Value));
+            }
+            // "fetched" is the oldest report, shown as the data age.
+            var text = new StringBuilder();
+            text.Append("fetched\t").Append(fetched).Append('\n');
+            var named = reports
+                .Select(r => new { Report = r, Limits = Get(r, "limits") as object[], Style = Style(Str(Get(r, "provider")) ?? "") })
+                .Where(p => p.Limits != null && p.Limits.Length > 0)
+                .OrderBy(p => p.Style[0], StringComparer.InvariantCulture);
+            var seenNames = new Dictionary<string, int>();
+            foreach (var p in named)
+            {
+                var rows = new List<Row>();
+                var seen = new HashSet<string>();
+                foreach (object limit in p.Limits)
+                {
+                    double? pct = UsedPercent(limit);
+                    if (!pct.HasValue) continue;
+                    object scope = Get(limit, "scope"), window = Get(limit, "window");
+                    // Antigravity reports one shared quota once per backend (Anthropic, OpenAI).
+                    if (!seen.Add((Str(Get(scope, "sharedGroup")) ?? Str(Get(limit, "id"))) + "\0" + (Str(Get(scope, "windowId")) ?? ""))) continue;
+                    rows.Add(new Row
+                    {
+                        Pool = PoolName(limit),
+                        Window = Clean(WindowLabel(limit)),
+                        Pct = pct.Value,
+                        ResetsAt = Round(Num(Get(window, "resetsAt")) ?? 0),
+                        Duration = Round(Num(Get(window, "durationMs")) ?? 0),
+                    });
+                }
+                if (rows.Count == 0) continue;
+                // Keep each pool's windows together (Gemini 5h, Gemini 7d, Claude+GPT 5h, ...); the provider's
+                // own unnamed pool first, then pools in report order, shortest window first within a pool.
+                List<string> pools = rows.Select(r => r.Pool).Distinct().OrderBy(pool => pool != "").ToList();
+                // Several accounts of one provider: "Claude", "Claude 2", ...
+                string name = p.Style[0];
+                int index;
+                seenNames.TryGetValue(name, out index);
+                seenNames[name] = ++index;
+                string account = Str(Get(Get(p.Report, "metadata"), "email")) ?? "";
+                text.Append("provider\t").Append(Clean(index == 1 ? name : name + " " + index)).Append('\t')
+                    .Append(Clean(account)).Append('\t').Append(p.Style[1]).Append('\n');
+                foreach (Row row in rows.OrderBy(r => pools.IndexOf(r.Pool)).ThenBy(r => r.Duration))
+                {
+                    text.Append("limit\t").Append(row.Pool != "" ? row.Pool + " " + row.Window : row.Window)
+                        .Append('\t').Append(row.Pct.ToString("0.00", CultureInfo.InvariantCulture))
+                        .Append('\t').Append(row.ResetsAt).Append('\t').Append(row.Window).Append('\t').Append(row.Duration).Append('\n');
+                }
+            }
+            return text.ToString();
         }
     }
 
@@ -1006,6 +1196,7 @@ namespace OmpUsageTray
         IntPtr parent = IntPtr.Zero;
         Rectangle bounds = Rectangle.Empty;
         bool shown;
+        int secondaryTrayLeft;
 
         public event EventHandler LeftClick;
         public event EventHandler RightClick;
@@ -1029,6 +1220,9 @@ namespace OmpUsageTray
 
         /// <summary>Position the user picked; persisted by the tray context. Right is the default.</summary>
         public bool PlaceLeft { get; private set; }
+        /// <summary>Monitor device name of the taskbar the user picked; null is the main taskbar.</summary>
+        public string Display { get; private set; }
+        public IntPtr AttachedTo { get { return parent; } }
         // What actually fits right now: Sync drops the providers with the most quota left.
         List<ProviderGroup> visible = new List<ProviderGroup>();
         string layoutKey = "";
@@ -1039,6 +1233,95 @@ namespace OmpUsageTray
         {
             PlaceLeft = placeLeft;
             Sync(true);
+        }
+
+        public void SetDisplay(string device)
+        {
+            Display = device;
+            Sync(true);
+        }
+
+        public sealed class Taskbar
+        {
+            public IntPtr Handle;
+            public string Device;
+            public bool Primary;
+            public Rectangle Bounds;
+
+            public string Label
+            {
+                get
+                {
+                    string digits = new string(Device.Where(char.IsDigit).ToArray());
+                    return "Display " + (digits.Length > 0 ? digits : "?") + (Primary ? " (main)" : "");
+                }
+            }
+        }
+
+        /// <summary>Every taskbar, left to right by monitor.</summary>
+        public static List<Taskbar> Taskbars()
+        {
+            var bars = new List<Taskbar>();
+            IntPtr main = Native.FindWindow("Shell_TrayWnd", null);
+            if (main != IntPtr.Zero) bars.Add(Describe(main, true));
+            for (IntPtr h = Native.FindWindowEx(IntPtr.Zero, IntPtr.Zero, "Shell_SecondaryTrayWnd", null); h != IntPtr.Zero;
+                 h = Native.FindWindowEx(IntPtr.Zero, h, "Shell_SecondaryTrayWnd", null))
+                bars.Add(Describe(h, false));
+            return bars.OrderBy(b => b.Bounds.Left).ThenBy(b => b.Bounds.Top).ToList();
+        }
+
+        static Taskbar Describe(IntPtr handle, bool primary)
+        {
+            Screen screen = Screen.FromHandle(handle);
+            return new Taskbar { Handle = handle, Primary = primary, Device = screen.DeviceName, Bounds = screen.Bounds };
+        }
+
+        IntPtr FindTaskbar(out bool secondary)
+        {
+            secondary = false;
+            if (Display != null)
+                foreach (Taskbar bar in Taskbars())
+                    if (string.Equals(bar.Device, Display, StringComparison.OrdinalIgnoreCase))
+                    {
+                        secondary = !bar.Primary;
+                        return bar.Handle;
+                    }
+            return Native.FindWindow("Shell_TrayWnd", null);
+        }
+
+        bool TrayRect(IntPtr taskbar, bool secondary, Native.RECT tb, bool refit, out Native.RECT tray)
+        {
+            tray = new Native.RECT();
+            if (!secondary)
+            {
+                IntPtr notify = Native.FindWindowEx(taskbar, IntPtr.Zero, "TrayNotifyWnd", null);
+                return notify != IntPtr.Zero && Native.GetWindowRect(notify, out tray);
+            }
+            if (refit || !shown || !Same(tb, lastTaskbar)) secondaryTrayLeft = SecondaryTrayLeft(taskbar, tb);
+            tray = new Native.RECT { Left = secondaryTrayLeft, Top = tb.Top, Right = tb.Right, Bottom = tb.Bottom };
+            return true;
+        }
+
+        static int SecondaryTrayLeft(IntPtr taskbar, Native.RECT tb)
+        {
+            int left = tb.Right;
+            IntPtr bridge = Native.FindWindowEx(taskbar, IntPtr.Zero, "Windows.UI.Composition.DesktopWindowContentBridge", null);
+            IntPtr site = bridge == IntPtr.Zero ? IntPtr.Zero : Native.FindWindowEx(bridge, IntPtr.Zero, "Windows.UI.Input.InputSite.WindowClass", null);
+            if (site == IntPtr.Zero) return left;
+            try
+            {
+                var root = System.Windows.Automation.AutomationElement.FromHandle(site);
+                var trayIcons = new System.Windows.Automation.PropertyCondition(System.Windows.Automation.AutomationElement.AutomationIdProperty, "SystemTrayIcon");
+                foreach (System.Windows.Automation.AutomationElement icon in root.FindAll(System.Windows.Automation.TreeScope.Descendants, trayIcons))
+                {
+                    System.Windows.Rect r = icon.Current.BoundingRectangle;
+                    if (!r.IsEmpty && r.Width > 0) left = Math.Min(left, (int)r.Left);
+                }
+            }
+            catch (System.Windows.Automation.ElementNotAvailableException) { }
+            catch (InvalidOperationException) { }
+            catch (COMException) { }
+            return left;
         }
 
         public bool Shows(ProviderGroup group)
@@ -1108,15 +1391,15 @@ namespace OmpUsageTray
         /// </summary>
         public void Sync(bool refit)
         {
-            IntPtr taskbar = Native.FindWindow("Shell_TrayWnd", null);
+            bool secondary;
+            IntPtr taskbar = FindTaskbar(out secondary);
             if (Handle != IntPtr.Zero && taskbar != parent) DestroyHandle();
             if (taskbar == IntPtr.Zero) return;
             if (Handle == IntPtr.Zero && !Create(taskbar)) return;
 
             Native.RECT tb, tray, startRect = new Native.RECT(), rebarRect = new Native.RECT();
-            IntPtr notify = Native.FindWindowEx(taskbar, IntPtr.Zero, "TrayNotifyWnd", null);
-            if (snap.Groups.Count == 0 || !Native.GetWindowRect(taskbar, out tb) || notify == IntPtr.Zero ||
-                !Native.GetWindowRect(notify, out tray) || tb.Right - tb.Left < tb.Bottom - tb.Top)
+            if (snap.Groups.Count == 0 || !Native.GetWindowRect(taskbar, out tb) || !TrayRect(taskbar, secondary, tb, refit, out tray) ||
+                tb.Right - tb.Left < tb.Bottom - tb.Top)
             {
                 Hide();
                 return;
@@ -1124,7 +1407,7 @@ namespace OmpUsageTray
             // Windows 11 draws app buttons in XAML; ReBarWindow32 keeps a stale rect. The "Start" window does
             // track the real button group: centered, the group is symmetric, so its right edge mirrors Start's left.
             IntPtr start = Native.FindWindowEx(taskbar, IntPtr.Zero, "Start", null);
-            IntPtr rebar = Native.FindWindowEx(taskbar, IntPtr.Zero, "ReBarWindow32", null);
+            IntPtr rebar = Native.FindWindowEx(taskbar, IntPtr.Zero, secondary ? "WorkerW" : "ReBarWindow32", null);
             bool hasStart = start != IntPtr.Zero && Native.GetWindowRect(start, out startRect);
             bool hasRebar = rebar != IntPtr.Zero && Native.GetWindowRect(rebar, out rebarRect);
             if (!refit && shown && Same(tb, lastTaskbar) && Same(tray, lastTray) && Same(startRect, lastStart) && Same(rebarRect, lastRebar))
@@ -1135,7 +1418,7 @@ namespace OmpUsageTray
             lastRebar = rebarRect;
 
             int h = tb.Bottom - tb.Top, left, right;
-            bool atLeft = FreeSpace(tb, tray, startRect, hasStart, rebarRect, hasRebar, CenteredTaskbar(), WidgetsButton(), out left, out right);
+            bool atLeft = FreeSpace(tb, tray, startRect, hasStart, rebarRect, hasRebar, CenteredTaskbar(), !secondary && WidgetsButton(), out left, out right);
 
             long now = Snapshot.Now();
             List<ProviderGroup> groups = Fit(snap.Groups, right - left, now);
@@ -1343,43 +1626,44 @@ namespace OmpUsageTray
 
     sealed class TrayContext : ApplicationContext
     {
-        static readonly DateTime Epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
-
-        readonly string dataFile, sessionsDir;
+        readonly string dataFile;
         readonly NotifyIcon tray = new NotifyIcon();
         readonly UsagePopup popup = new UsagePopup();
         readonly TaskbarStrip strip;
         // Hidden tool window that owns the native context menu; never shown, so no taskbar button.
         readonly NativeWindow menuOwner = new NativeWindow();
         readonly string layoutFile;
-        readonly FileSystemWatcher watcher;
-        readonly System.Windows.Forms.Timer reloadDebounce = new System.Windows.Forms.Timer { Interval = 250 };
-        readonly System.Windows.Forms.Timer idleExit = new System.Windows.Forms.Timer { Interval = 5000 };
         readonly System.Windows.Forms.Timer layout = new System.Windows.Forms.Timer { Interval = 2000 };
         // Countdowns and past-reset windows change with time alone; redraw once a minute, on the minute.
         readonly System.Windows.Forms.Timer minute = new System.Windows.Forms.Timer();
         readonly System.Windows.Forms.Timer trim = new System.Windows.Forms.Timer { Interval = 1500 };
-        readonly Dictionary<int, Process> sessions = new Dictionary<int, Process>();
+        readonly System.Windows.Forms.Timer refresh = new System.Windows.Forms.Timer { Interval = 60000 };
         IntPtr iconHandle = IntPtr.Zero;
         Snapshot snap = new Snapshot();
-        string iconKey;
-
-        public bool UserQuit { get; private set; }
+        string iconKey, dataText;
+        bool fetching;
 
         public TrayContext(string root)
         {
             dataFile = Path.Combine(root, "usage.tsv");
-            sessionsDir = Path.Combine(root, "sessions");
-            Directory.CreateDirectory(sessionsDir);
 
-            IntPtr forceHandle = popup.Handle; // watchers and process events marshal through it
+            IntPtr forceHandle = popup.Handle; // the feed's worker thread marshals through it
 
             using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) strip = new TaskbarStrip(g.DpiX);
             layoutFile = Path.Combine(root, "layout.txt");
             bool placeLeft = false;
-            try { placeLeft = File.ReadAllText(layoutFile).Split((char[])null, StringSplitOptions.RemoveEmptyEntries).Contains("left"); }
+            string display = null;
+            try
+            {
+                foreach (string token in File.ReadAllText(layoutFile).Split((char[])null, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    if (token == "left") placeLeft = true;
+                    else if (token.StartsWith(DisplayToken, StringComparison.Ordinal)) display = token.Substring(DisplayToken.Length);
+                }
+            }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
+            strip.SetDisplay(display);
             strip.SetPosition(placeLeft);
             popup.SetPosition(placeLeft);
             popup.PositionPicked += SavePosition;
@@ -1412,42 +1696,18 @@ namespace OmpUsageTray
             };
             trim.Tick += (s, e) => { trim.Stop(); TrimMemory(); };
             popup.VisibleChanged += (s, e) => { if (!popup.Visible) ScheduleTrim(); };
-
-            reloadDebounce.Tick += (s, e) => { reloadDebounce.Stop(); Reload(); };
-            idleExit.Tick += (s, e) => { idleExit.Stop(); if (sessions.Count == 0) ExitThread(); };
-
-            // One watcher for usage.tsv and sessions/<pid>.
-            watcher = new FileSystemWatcher(root)
-            {
-                IncludeSubdirectories = true,
-                NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size,
-                SynchronizingObject = popup,
-            };
-            string sessionPrefix = "sessions" + Path.DirectorySeparatorChar;
-            FileSystemEventHandler changed = (s, e) =>
-            {
-                if (string.Equals(e.Name, "usage.tsv", StringComparison.OrdinalIgnoreCase))
-                {
-                    reloadDebounce.Stop();
-                    reloadDebounce.Start();
-                }
-                else if (e.ChangeType == WatcherChangeTypes.Created && e.Name.StartsWith(sessionPrefix, StringComparison.OrdinalIgnoreCase))
-                    Register(e.FullPath);
-            };
-            watcher.Changed += changed;
-            watcher.Created += changed;
-            watcher.Renamed += (s, e) => changed(s, e);
-            watcher.EnableRaisingEvents = true;
-
-            foreach (string file in Directory.GetFiles(sessionsDir)) Register(file);
+            refresh.Tick += (s, e) => Fetch();
 
             SystemEvents.UserPreferenceChanged += OnPreferenceChanged;
-            Reload();
+            Snapshot saved = Snapshot.Load(dataFile);
+            if (saved != null) Show(saved);
+            else UpdateIcon();
             tray.Visible = true;
             layout.Start();
             ArmMinute();
             ScheduleTrim();
-            if (sessions.Count == 0) idleExit.Start();
+            refresh.Start();
+            Fetch();
         }
 
         void ArmMinute()
@@ -1475,9 +1735,10 @@ namespace OmpUsageTray
             Native.SetProcessWorkingSetSize(Native.GetCurrentProcess(), (IntPtr)(-1), (IntPtr)(-1));
         }
 
-        const int CmdDetails = 1, CmdLeft = 2, CmdRight = 3, CmdQuit = 4;
+        const int CmdDetails = 1, CmdLeft = 2, CmdRight = 3, CmdQuit = 4, CmdDisplay = 100;
+        const string DisplayToken = "display=";
 
-        public static IntPtr BuildMenu(bool placeLeft, bool centered)
+        public static IntPtr BuildMenu(bool placeLeft, bool centered, IList<string> displays, int checkedDisplay)
         {
             const uint MF_STRING = 0, MF_GRAYED = 0x1, MF_CHECKED = 0x8, MF_SEPARATOR = 0x800;
             bool atLeft = placeLeft && centered;
@@ -1487,6 +1748,13 @@ namespace OmpUsageTray
             Native.AppendMenu(menu, MF_STRING | MF_GRAYED, UIntPtr.Zero, "Taskbar position");
             Native.AppendMenu(menu, MF_STRING | (atLeft ? MF_CHECKED : 0) | (centered ? 0 : MF_GRAYED), (UIntPtr)CmdLeft, "Left");
             Native.AppendMenu(menu, MF_STRING | (atLeft ? 0 : MF_CHECKED), (UIntPtr)CmdRight, "Right");
+            if (displays.Count > 1)
+            {
+                Native.AppendMenu(menu, MF_SEPARATOR, UIntPtr.Zero, null);
+                Native.AppendMenu(menu, MF_STRING | MF_GRAYED, UIntPtr.Zero, "Taskbar display");
+                for (int i = 0; i < displays.Count; i++)
+                    Native.AppendMenu(menu, MF_STRING | (i == checkedDisplay ? MF_CHECKED : 0), (UIntPtr)(uint)(CmdDisplay + i), displays[i]);
+            }
             Native.AppendMenu(menu, MF_SEPARATOR, UIntPtr.Zero, null);
             Native.AppendMenu(menu, MF_STRING, (UIntPtr)CmdQuit, "Quit");
             return menu;
@@ -1495,7 +1763,9 @@ namespace OmpUsageTray
         void ShowMenu()
         {
             const uint TPM_RIGHTBUTTON = 0x2, TPM_BOTTOMALIGN = 0x20, TPM_RETURNCMD = 0x100;
-            IntPtr menu = BuildMenu(strip.PlaceLeft, TaskbarStrip.CenteredTaskbar());
+            List<TaskbarStrip.Taskbar> bars = TaskbarStrip.Taskbars();
+            IntPtr menu = BuildMenu(strip.PlaceLeft, TaskbarStrip.CenteredTaskbar(), bars.Select(b => b.Label).ToList(),
+                bars.FindIndex(b => b.Handle == strip.AttachedTo));
             Point at = Cursor.Position;
             // A popup menu closes on outside clicks only while its owner is the foreground window;
             // WM_NULL afterwards is the documented companion so the next open works too.
@@ -1513,9 +1783,16 @@ namespace OmpUsageTray
                     SavePosition(cmd == CmdLeft);
                     break;
                 case CmdQuit:
-                    UserQuit = true;
                     ExitThread();
                     return;
+                default:
+                    if (cmd >= CmdDisplay && cmd < CmdDisplay + bars.Count)
+                    {
+                        TaskbarStrip.Taskbar bar = bars[cmd - CmdDisplay];
+                        strip.SetDisplay(bar.Primary ? null : bar.Device);
+                        SaveLayout();
+                    }
+                    break;
             }
             ScheduleTrim();
         }
@@ -1524,7 +1801,13 @@ namespace OmpUsageTray
         {
             strip.SetPosition(placeLeft);
             popup.SetPosition(placeLeft);
-            try { File.WriteAllText(layoutFile, placeLeft ? "left" : "right"); }
+            SaveLayout();
+        }
+
+        void SaveLayout()
+        {
+            string text = (strip.PlaceLeft ? "left" : "right") + (strip.Display != null ? " " + DisplayToken + strip.Display : "");
+            try { File.WriteAllText(layoutFile, text); }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
         }
@@ -1535,83 +1818,37 @@ namespace OmpUsageTray
             strip.Render();
         }
 
-        void Register(string path)
+        void Fetch()
         {
-            int pid;
-            if (!int.TryParse(Path.GetFileName(path), out pid) || sessions.ContainsKey(pid)) return;
-
-            long startedAt = 0;
-            try { long.TryParse(File.ReadAllText(path).Trim(), out startedAt); }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
-
-            Process process;
-            try { process = Process.GetProcessById(pid); }
-            catch (ArgumentException) { TryDelete(path); return; }
-
-            // A stale file from a crashed omp can name a reused PID; the start time tells them apart.
-            if (startedAt > 0)
+            if (fetching) return;
+            fetching = true;
+            ThreadPool.QueueUserWorkItem(_ =>
             {
-                try
-                {
-                    long actual = (long)(process.StartTime.ToUniversalTime() - Epoch).TotalMilliseconds;
-                    if (Math.Abs(actual - startedAt) > 10000) { process.Dispose(); TryDelete(path); return; }
-                }
-                catch (InvalidOperationException) { process.Dispose(); TryDelete(path); return; }
-                catch (System.ComponentModel.Win32Exception) { }
-            }
-
-            process.SynchronizingObject = popup;
-            process.Exited += (s, e) =>
-            {
-                sessions.Remove(pid);
-                process.Dispose();
-                TryDelete(path);
-                popup.Invalidate();
-                if (sessions.Count == 0) idleExit.Start();
-            };
-            sessions[pid] = process;
-            idleExit.Stop();
-            try { process.EnableRaisingEvents = true; }
-            catch (InvalidOperationException) { sessions.Remove(pid); process.Dispose(); TryDelete(path); }
-            catch (System.ComponentModel.Win32Exception) { }
-        }
-
-        static void TryDelete(string path)
-        {
-            try { File.Delete(path); }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
-        }
-
-        /// <summary>True when an omp process registered after this instance stopped watching.</summary>
-        public bool HasLiveSessionsOnDisk()
-        {
-            foreach (string file in Directory.GetFiles(sessionsDir))
-            {
-                int pid;
-                if (!int.TryParse(Path.GetFileName(file), out pid)) continue;
-                try
-                {
-                    using (Process p = Process.GetProcessById(pid))
-                        if (!p.HasExited) return true;
-                }
-                catch (ArgumentException) { }
+                string text = UsageFeed.Fetch();
+                try { popup.BeginInvoke((Action)(() => Apply(text))); }
                 catch (InvalidOperationException) { }
-                catch (System.ComponentModel.Win32Exception) { return true; }
-            }
-            return false;
+            });
         }
 
-        void Reload()
+        void Apply(string text)
         {
-            Snapshot next = Snapshot.Load(dataFile);
-            if (next == null)
+            fetching = false;
+            if (text == null || text == dataText) return;
+            dataText = text;
+            Show(Snapshot.Parse(text));
+            string tmp = dataFile + ".tmp";
+            try
             {
-                if (File.Exists(dataFile)) reloadDebounce.Start(); // locked mid-replace; retry shortly
-                else UpdateIcon();
-                return;
+                File.WriteAllText(tmp, text, new UTF8Encoding(false));
+                if (File.Exists(dataFile)) File.Replace(tmp, dataFile, null);
+                else File.Move(tmp, dataFile);
             }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        void Show(Snapshot next)
+        {
             snap = next;
             popup.SetSnapshot(next);
             strip.SetSnapshot(next);
@@ -1680,9 +1917,7 @@ namespace OmpUsageTray
             layout.Stop();
             minute.Stop();
             trim.Stop();
-            watcher.Dispose();
-            foreach (Process p in sessions.Values) p.Dispose();
-            sessions.Clear();
+            refresh.Stop();
             strip.Dispose();
             tray.Visible = false;
             tray.Dispose();
@@ -1699,22 +1934,17 @@ namespace OmpUsageTray
         static void Main()
         {
             string root = Path.GetDirectoryName(Application.ExecutablePath);
-            // Launched from omp's project directory; don't keep it locked while the widget runs.
+            // Don't keep the launching directory locked while the widget runs.
             Directory.SetCurrentDirectory(root);
-            bool relaunch;
             bool created;
             using (var mutex = new Mutex(true, @"Local\omp-usage-tray", out created))
             {
                 if (!created) return;
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                var context = new TrayContext(root);
-                Application.Run(context);
+                Application.Run(new TrayContext(root));
                 mutex.ReleaseMutex();
-                // An omp that started during shutdown saw the mutex held and skipped its launch.
-                relaunch = !context.UserQuit && context.HasLiveSessionsOnDisk();
             }
-            if (relaunch) Process.Start(Application.ExecutablePath);
         }
     }
 }

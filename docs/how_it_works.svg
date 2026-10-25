@@ -1,11 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="270" viewBox="0 0 880 270">
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="250" viewBox="0 0 880 250">
   <title>How omp usage tray works</title>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0 0 L10 5 L0 10 z" fill="#4c8dff"/>
-    </marker>
-    <marker id="arrow-dim" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M0 0 L10 5 L0 10 z" fill="#8a8a8a"/>
     </marker>
   </defs>
   <style>
@@ -18,29 +15,28 @@
     .note { fill: #8a8a8a; font-size: 12px; }
   </style>
 
-  <rect width="880" height="270" rx="14" fill="#1c1c1c"/>
+  <rect width="880" height="250" rx="14" fill="#1c1c1c"/>
 
   <rect class="card" x="30" y="40" width="220" height="120" rx="10"/>
-  <text class="title" x="140" y="84" text-anchor="middle">omp sessions</text>
-  <text class="mono" x="140" y="110" text-anchor="middle">usage-tray.ts</text>
-  <text class="sub" x="140" y="132" text-anchor="middle">extension in every session</text>
+  <text class="title" x="140" y="84" text-anchor="middle">omp</text>
+  <text class="mono" x="140" y="110" text-anchor="middle">omp usage --json</text>
+  <text class="sub" x="140" y="132" text-anchor="middle">cached provider reports</text>
 
   <rect class="card" x="330" y="40" width="220" height="120" rx="10"/>
-  <text class="title" x="440" y="84" text-anchor="middle">Data directory</text>
-  <text class="mono" x="440" y="110" text-anchor="middle">%LOCALAPPDATA%\omp-usage-tray</text>
-  <text class="mono" x="440" y="132" text-anchor="middle">usage.tsv, sessions\&lt;pid&gt;</text>
+  <text class="title" x="440" y="84" text-anchor="middle">omp-usage-tray.exe</text>
+  <text class="sub" x="440" y="110" text-anchor="middle">taskbar strip, tray icon</text>
+  <text class="sub" x="440" y="132" text-anchor="middle">Details popup</text>
 
   <rect class="card" x="630" y="40" width="220" height="120" rx="10"/>
-  <text class="title" x="740" y="84" text-anchor="middle">omp-usage-tray.exe</text>
-  <text class="sub" x="740" y="110" text-anchor="middle">taskbar strip, tray icon</text>
-  <text class="sub" x="740" y="132" text-anchor="middle">Details popup</text>
+  <text class="title" x="740" y="84" text-anchor="middle">Data directory</text>
+  <text class="mono" x="740" y="110" text-anchor="middle">%LOCALAPPDATA%\omp-usage-tray</text>
+  <text class="mono" x="740" y="132" text-anchor="middle">usage.tsv, layout.txt</text>
 
   <line x1="254" y1="100" x2="324" y2="100" stroke="#4c8dff" stroke-width="2" marker-end="url(#arrow)"/>
-  <text class="label" x="290" y="88" text-anchor="middle">writes</text>
+  <text class="label" x="290" y="88" text-anchor="middle">every minute</text>
 
   <line x1="554" y1="100" x2="624" y2="100" stroke="#4c8dff" stroke-width="2" marker-end="url(#arrow)"/>
-  <text class="label" x="590" y="88" text-anchor="middle">notifies</text>
+  <text class="label" x="590" y="88" text-anchor="middle">saves</text>
 
-  <path d="M140 164 V205 H740 V170" fill="none" stroke="#8a8a8a" stroke-width="1.5" stroke-dasharray="5 5" marker-end="url(#arrow-dim)"/>
-  <text class="note" x="440" y="232" text-anchor="middle">starts the widget; the widget exits 5 s after the last omp process ends</text>
+  <text class="note" x="440" y="210" text-anchor="middle">Windows starts the widget at sign-in; it runs until you choose Quit</text>
 </svg>

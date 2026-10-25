@@ -1,7 +1,7 @@
 @echo off
-rem Stops the widget and removes it, its data directory and the omp extension.
+rem Stops the widget and removes it, its sign-in entry and its data directory.
 setlocal
 taskkill /im omp-usage-tray.exe /f >nul 2>&1
-del /q "%USERPROFILE%\.omp\agent\extensions\usage-tray.ts" 2>nul
+reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v omp-usage-tray /f >nul 2>&1
 if exist "%LOCALAPPDATA%\omp-usage-tray" rmdir /s /q "%LOCALAPPDATA%\omp-usage-tray"
-echo Removed. Restart open omp sessions to unload the extension.
+echo Removed.
