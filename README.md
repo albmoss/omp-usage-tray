@@ -3,7 +3,8 @@
 # omp usage tray
 
 A Windows taskbar widget that shows how much quota you have left with every provider logged into
-[oh-my-pi (`omp`)](https://github.com/can1357/oh-my-pi).
+[oh-my-pi (`omp`)](https://github.com/can1357/oh-my-pi). It can also show the Gemini limits
+from the [Antigravity CLI (`agy`)](https://antigravity.google/docs/getting-started?tab=cli).
 
 <img src="docs/strip.png" alt="The widget in the taskbar" width="735">
 
@@ -32,8 +33,8 @@ first. Screenshots use made-up data.
 
 ## Install
 
-You need Windows 11 (Windows 10 is untested) and omp with at least one provider logged in. The widget
-is compiled with the .NET Framework that ships with Windows, so there is nothing else to install.
+You need Windows 11 (Windows 10 is untested) and a signed-in account in omp or `agy`. The widget
+is compiled with the .NET Framework that ships with Windows.
 
 ```bat
 git clone https://github.com/albmoss/omp-usage-tray.git
@@ -48,23 +49,23 @@ after pulling updates, and `uninstall.cmd` to remove everything.
 ## How it works
 
 <p align="center">
-  <img src="docs/how_it_works.svg" alt="Every minute the widget runs omp usage --json and redraws from its output; usage.tsv keeps the last snapshot" width="880">
+  <img src="docs/how_it_works.svg" alt="Quota commands feed the taskbar widget. usage.tsv keeps the last snapshot." width="880">
 </p>
 
 Once a minute the widget runs `omp usage --json` in the background, the same reports `omp usage`
 prints. omp answers from its cache and asks the providers again only when the cached reports are a
-few minutes old. The widget saves the last snapshot to `usage.tsv` so it has something to show right
-after sign-in, and redraws once a minute for the countdowns. The data, including the account emails
-shown in Details, stays in `%LOCALAPPDATA%\omp-usage-tray\`.
+few minutes old. If there is no Antigravity quota in the report, the widget runs
+`agy -p /usage --output-format json` to get the Gemini limits. The last snapshot, including
+any account emails shown in Details, stays in `%LOCALAPPDATA%\omp-usage-tray\`.
+
+On Windows 11 24H2 and newer, both quota commands share a windowless console with their subprocesses.
 
 ## Limitations
 
 - Only horizontal taskbars. With a vertical taskbar you still get the tray icon, which always stays
   on the main display.
 - The left position works only with a centered taskbar.
-- A provider appears only if `omp usage` reports percentage limits for it.
-- `omp` must be on `PATH`. The widget reads the JSON output of `omp usage`, so an omp update that
-  changes it may require an update here.
+- The CLI supplying the quota must be on `PATH`. Changes to its JSON output may require a widget update.
 
 ## Credits
 

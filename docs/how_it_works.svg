@@ -18,9 +18,9 @@
   <rect width="880" height="250" rx="14" fill="#1c1c1c"/>
 
   <rect class="card" x="30" y="40" width="220" height="120" rx="10"/>
-  <text class="title" x="140" y="84" text-anchor="middle">omp</text>
+  <text class="title" x="140" y="84" text-anchor="middle">Quota sources</text>
   <text class="mono" x="140" y="110" text-anchor="middle">omp usage --json</text>
-  <text class="sub" x="140" y="132" text-anchor="middle">cached provider reports</text>
+  <text class="mono" x="140" y="132" text-anchor="middle">agy -p /usage (Gemini)</text>
 
   <rect class="card" x="330" y="40" width="220" height="120" rx="10"/>
   <text class="title" x="440" y="84" text-anchor="middle">omp-usage-tray.exe</text>

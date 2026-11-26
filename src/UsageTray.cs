@@ -1,5 +1,4 @@
 // Taskbar widget for omp provider usage limits.
-// Data comes from `omp usage --json`, run by the widget once a minute and cached in usage.tsv.
 // Lifetime: starts at Windows sign-in (Run key set by install.cmd) and runs until Quit.
 // Shows remaining quota as bracket gauges (left arc 5h, right arc 7d) around each provider's mark: a strip
 // embedded in the taskbar next to the tray, plus a tray icon.
@@ -184,10 +183,28 @@ namespace OmpUsageTray
         }
     }
 
-    /// <summary>Runs `omp usage --json` (omp's cached reports, refreshed by omp when stale) and turns them into usage.tsv text.</summary>
     static class UsageFeed
     {
         const double HourMs = 3600000, DayMs = 86400000;
+        static readonly bool hasWindowlessConsole = TryAllocateWindowlessConsole();
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct ConsoleOptions
+        {
+            public int Mode, UseShowWindow;
+            public ushort ShowWindow;
+        }
+
+        [DllImport("kernel32.dll", ExactSpelling = true)]
+        static extern int AllocConsoleWithOptions(ref ConsoleOptions options, IntPtr result);
+
+        static bool TryAllocateWindowlessConsole()
+        {
+            const int noWindow = 2;
+            var options = new ConsoleOptions { Mode = noWindow };
+            try { return AllocConsoleWithOptions(ref options, IntPtr.Zero) == 0; }
+            catch (EntryPointNotFoundException) { return false; }
+        }
 
         /// <summary>Display name and brand color; "mono" follows the theme (white on dark, black on light).</summary>
         static readonly Dictionary<string, string[]> Providers = new Dictionary<string, string[]>
@@ -208,25 +225,37 @@ namespace OmpUsageTray
             public long ResetsAt, Duration;
         }
 
-        /// <summary>Null when omp is missing, hangs, fails, or reports nothing.</summary>
         public static string Fetch()
         {
-            var info = new ProcessStartInfo("omp.exe", "usage --json")
+            var serializer = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+            var reports = Get(ReadJson("omp.exe", "usage --json", 60000, serializer), "reports") as object[] ?? Array.Empty<object>();
+            const string antigravity = "google-antigravity";
+            bool hasAntigravity = reports.Any(report =>
+                Str(Get(report, "provider")) == antigravity &&
+                (Get(report, "limits") as object[] ?? Array.Empty<object>()).Any(limit => UsedPercent(limit).HasValue));
+            List<Row> gemini = hasAntigravity ? null : GeminiRows(ReadJson("agy.exe", "-p /usage --output-format json", 15000, serializer, "AGY_CLI_DISABLE_AUTO_UPDATE", "true"));
+            return reports.Length == 0 && gemini == null ? null : Serialize(reports, gemini, Snapshot.Now());
+        }
+
+        static object ReadJson(string file, string args, int timeout, JavaScriptSerializer serializer, string envKey = null, string envValue = null)
+        {
+            var info = new ProcessStartInfo(file, args)
             {
                 UseShellExecute = false,
-                CreateNoWindow = true,
+                CreateNoWindow = !hasWindowlessConsole,
                 RedirectStandardOutput = true,
                 StandardOutputEncoding = new UTF8Encoding(false),
             };
+            if (envKey != null) info.EnvironmentVariables[envKey] = envValue;
             string json;
             try
             {
-                using (Process omp = Process.Start(info))
+                using (Process child = Process.Start(info))
                 {
-                    var read = omp.StandardOutput.ReadToEndAsync();
-                    if (!read.Wait(60000))
+                    var read = child.StandardOutput.ReadToEndAsync();
+                    if (!read.Wait(timeout))
                     {
-                        try { omp.Kill(); }
+                        try { child.Kill(); }
                         catch (InvalidOperationException) { }
                         catch (System.ComponentModel.Win32Exception) { }
                         return null;
@@ -237,12 +266,11 @@ namespace OmpUsageTray
             catch (System.ComponentModel.Win32Exception) { return null; }
             catch (InvalidOperationException) { return null; }
             catch (IOException) { return null; }
+            catch (AggregateException) { return null; }
 
-            object[] reports;
-            try { reports = Get(new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.DeserializeObject(json), "reports") as object[]; }
+            try { return serializer.DeserializeObject(json); }
             catch (ArgumentException) { return null; }
             catch (InvalidOperationException) { return null; }
-            return reports != null && reports.Length > 0 ? Serialize(reports, Snapshot.Now()) : null;
         }
 
         static object Get(object node, string key)
@@ -311,7 +339,40 @@ namespace OmpUsageTray
             return Clean(model ?? (Regex.IsMatch(label, @"\b(hours?|days?|week(ly)?)\b", RegexOptions.IgnoreCase) ? "" : label));
         }
 
-        public static string Serialize(object[] reports, long now)
+        static List<Row> GeminiRows(object response)
+        {
+            var groups = Get(Get(Get(response, "command"), "data"), "groups") as object[];
+            if (groups == null) return null;
+            List<Row> rows = null;
+            foreach (object group in groups)
+            {
+                var buckets = Get(group, "buckets") as object[];
+                if (buckets == null) continue;
+                foreach (object bucket in buckets)
+                {
+                    string id = Str(Get(bucket, "id"));
+                    bool weekly = id == "gemini-weekly";
+                    if (!weekly && id != "gemini-5h") continue;
+                    if (Get(bucket, "disabled") as bool? == true) continue;
+                    double? remaining = Num(Get(bucket, "remaining_fraction"));
+                    if (!remaining.HasValue || remaining.Value < 0 || remaining.Value > 1) continue;
+                    DateTimeOffset reset;
+                    bool hasReset = DateTimeOffset.TryParse(Str(Get(bucket, "reset_time")), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out reset);
+                    if (rows == null) rows = new List<Row>(2);
+                    rows.Add(new Row
+                    {
+                        Pool = "Gemini",
+                        Window = weekly ? "7d" : "5h",
+                        Pct = (1 - remaining.Value) * 100,
+                        ResetsAt = hasReset ? reset.ToUnixTimeMilliseconds() : 0,
+                        Duration = weekly ? 7 * (long)DayMs : 5 * (long)HourMs,
+                    });
+                }
+            }
+            return rows;
+        }
+
+        static string Serialize(object[] reports, List<Row> gemini, long now)
         {
             long fetched = now;
             foreach (object report in reports)
@@ -322,6 +383,11 @@ namespace OmpUsageTray
             // "fetched" is the oldest report, shown as the data age.
             var text = new StringBuilder();
             text.Append("fetched\t").Append(fetched).Append('\n');
+            if (gemini != null)
+            {
+                string[] style = Style("google-antigravity");
+                AppendGroup(text, style[0], "", style[1], gemini.OrderBy(r => r.Duration));
+            }
             var named = reports
                 .Select(r => new { Report = r, Limits = Get(r, "limits") as object[], Style = Style(Str(Get(r, "provider")) ?? "") })
                 .Where(p => p.Limits != null && p.Limits.Length > 0)
@@ -357,16 +423,21 @@ namespace OmpUsageTray
                 seenNames.TryGetValue(name, out index);
                 seenNames[name] = ++index;
                 string account = Str(Get(Get(p.Report, "metadata"), "email")) ?? "";
-                text.Append("provider\t").Append(Clean(index == 1 ? name : name + " " + index)).Append('\t')
-                    .Append(Clean(account)).Append('\t').Append(p.Style[1]).Append('\n');
-                foreach (Row row in rows.OrderBy(r => pools.IndexOf(r.Pool)).ThenBy(r => r.Duration))
-                {
-                    text.Append("limit\t").Append(row.Pool != "" ? row.Pool + " " + row.Window : row.Window)
-                        .Append('\t').Append(row.Pct.ToString("0.00", CultureInfo.InvariantCulture))
-                        .Append('\t').Append(row.ResetsAt).Append('\t').Append(row.Window).Append('\t').Append(row.Duration).Append('\n');
-                }
+                AppendGroup(text, index == 1 ? name : name + " " + index, account, p.Style[1],
+                    rows.OrderBy(r => pools.IndexOf(r.Pool)).ThenBy(r => r.Duration));
             }
             return text.ToString();
+        }
+
+        static void AppendGroup(StringBuilder text, string name, string account, string color, IEnumerable<Row> rows)
+        {
+            text.Append("provider\t").Append(Clean(name)).Append('\t').Append(Clean(account)).Append('\t').Append(color).Append('\n');
+            foreach (Row row in rows)
+            {
+                text.Append("limit\t").Append(row.Pool != "" ? row.Pool + " " + row.Window : row.Window)
+                    .Append('\t').Append(row.Pct.ToString("0.00", CultureInfo.InvariantCulture))
+                    .Append('\t').Append(row.ResetsAt).Append('\t').Append(row.Window).Append('\t').Append(row.Duration).Append('\n');
+            }
         }
     }
 
