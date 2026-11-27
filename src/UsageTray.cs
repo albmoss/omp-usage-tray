@@ -1,4 +1,4 @@
-// Taskbar widget for omp provider usage limits.
+// Taskbar widget for AI provider usage limits.
 // Lifetime: starts at Windows sign-in (Run key set by install.cmd) and runs until Quit.
 // Shows remaining quota as bracket gauges (left arc 5h, right arc 7d) around each provider's mark: a strip
 // embedded in the taskbar next to the tray, plus a tray icon.
@@ -13,10 +13,13 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.Globalization;
 using System.IO;
+using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -186,7 +189,18 @@ namespace OmpUsageTray
     static class UsageFeed
     {
         const double HourMs = 3600000, DayMs = 86400000;
+        const int HttpTimeoutMs = 10000;
         static readonly bool hasWindowlessConsole = TryAllocateWindowlessConsole();
+
+        static UsageFeed()
+        {
+            try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | (SecurityProtocolType)12288; }
+            catch (NotSupportedException)
+            {
+                try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; }
+                catch (NotSupportedException) { }
+            }
+        }
 
         [StructLayout(LayoutKind.Sequential)]
         struct ConsoleOptions
@@ -206,7 +220,6 @@ namespace OmpUsageTray
             catch (EntryPointNotFoundException) { return false; }
         }
 
-        /// <summary>Display name and brand color; "mono" follows the theme (white on dark, black on light).</summary>
         static readonly Dictionary<string, string[]> Providers = new Dictionary<string, string[]>
         {
             { "anthropic", new[] { "Claude", "#D97757" } },
@@ -215,8 +228,6 @@ namespace OmpUsageTray
             { "google-gemini-cli", new[] { "Gemini CLI", "#8E75F2" } },
             { "github-copilot", new[] { "Copilot", "#A371F7" } },
         };
-        /// <summary>Unknown providers get a stable color from this palette, keyed by provider id.</summary>
-        static readonly string[] FallbackPalette = { "#E3B341", "#DB61A2", "#56D4DD", "#7EE787", "#F0883E", "#A5D6FF" };
 
         sealed class Row
         {
@@ -225,34 +236,123 @@ namespace OmpUsageTray
             public long ResetsAt, Duration;
         }
 
-        public static string Fetch()
+        sealed class FeedGroup
         {
-            var serializer = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
-            var reports = Get(ReadJson("omp.exe", "usage --json", 60000, serializer), "reports") as object[] ?? Array.Empty<object>();
-            const string antigravity = "google-antigravity";
-            bool hasAntigravity = reports.Any(report =>
-                Str(Get(report, "provider")) == antigravity &&
-                (Get(report, "limits") as object[] ?? Array.Empty<object>()).Any(limit => UsedPercent(limit).HasValue));
-            List<Row> gemini = hasAntigravity ? null : GeminiRows(ReadJson("agy.exe", "-p /usage --output-format json", 15000, serializer, "AGY_CLI_DISABLE_AUTO_UPDATE", "true"));
-            return reports.Length == 0 && gemini == null ? null : Serialize(reports, gemini, Snapshot.Now());
+            public string Name, Account, Color;
+            public List<Row> Rows;
         }
 
-        static object ReadJson(string file, string args, int timeout, JavaScriptSerializer serializer, string envKey = null, string envValue = null)
+        public static string Fetch()
+        {
+            long now = Snapshot.Now();
+            var tasks = new Task<FeedGroup>[]
+            {
+                Task.Factory.StartNew(() => FetchAntigravity()),
+                Task.Factory.StartNew(() => FetchCodex(now)),
+                Task.Factory.StartNew(() => FetchClaude(now)),
+                Task.Factory.StartNew(() => FetchCopilot(now)),
+            };
+            try { Task.WaitAll(tasks); }
+            catch (AggregateException) { }
+            var groups = new List<FeedGroup>();
+            foreach (Task<FeedGroup> task in tasks)
+            {
+                if (task.Status != TaskStatus.RanToCompletion) continue;
+                FeedGroup group = task.Result;
+                if (group != null && group.Rows != null && group.Rows.Count > 0) groups.Add(group);
+            }
+            return groups.Count == 0 ? null : Serialize(groups, Snapshot.Now());
+        }
+
+        static JavaScriptSerializer NewSerializer()
+        {
+            return new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+        }
+
+        static string Home()
+        {
+            return Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        }
+
+        static object ReadJsonFile(string path, JavaScriptSerializer serializer)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
+            try
+            {
+                string raw = File.ReadAllText(path, Encoding.UTF8);
+                return serializer.DeserializeObject(raw);
+            }
+            catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
+            catch (ArgumentException) { return null; }
+            catch (InvalidOperationException) { return null; }
+        }
+
+        static object ReadJsonHttp(string url, string method, Dictionary<string, string> headers, string body, JavaScriptSerializer serializer)
+        {
+            try
+            {
+                var req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = method;
+                req.Timeout = HttpTimeoutMs;
+                req.ReadWriteTimeout = HttpTimeoutMs;
+                req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
+                if (headers != null)
+                {
+                    foreach (KeyValuePair<string, string> kv in headers)
+                    {
+                        if (string.Equals(kv.Key, "Accept", StringComparison.OrdinalIgnoreCase)) req.Accept = kv.Value;
+                        else if (string.Equals(kv.Key, "User-Agent", StringComparison.OrdinalIgnoreCase)) req.UserAgent = kv.Value;
+                        else if (string.Equals(kv.Key, "Content-Type", StringComparison.OrdinalIgnoreCase)) req.ContentType = kv.Value;
+                        else req.Headers[kv.Key] = kv.Value;
+                    }
+                }
+                if (body != null)
+                {
+                    byte[] payload = new UTF8Encoding(false).GetBytes(body);
+                    req.ContentLength = payload.Length;
+                    using (Stream stream = req.GetRequestStream()) stream.Write(payload, 0, payload.Length);
+                }
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                using (Stream stream = resp.GetResponseStream())
+                using (var reader = new StreamReader(stream, Encoding.UTF8))
+                    return serializer.DeserializeObject(reader.ReadToEnd());
+            }
+            catch (WebException) { return null; }
+            catch (IOException) { return null; }
+            catch (ArgumentException) { return null; }
+            catch (InvalidOperationException) { return null; }
+        }
+
+        static object ReadJsonCommand(string file, string args, int timeout, JavaScriptSerializer serializer, string envKey, string envValue)
         {
             var info = new ProcessStartInfo(file, args)
             {
                 UseShellExecute = false,
                 CreateNoWindow = !hasWindowlessConsole,
                 RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                RedirectStandardInput = true,
                 StandardOutputEncoding = new UTF8Encoding(false),
             };
+            var keys = new List<string>();
+            foreach (string key in info.EnvironmentVariables.Keys) keys.Add(key);
+            foreach (string key in keys)
+            {
+                if (key.StartsWith("ANTIGRAVITY_", StringComparison.OrdinalIgnoreCase) ||
+                    key.StartsWith("AGY_", StringComparison.OrdinalIgnoreCase) ||
+                    key.StartsWith("GEMINI_", StringComparison.OrdinalIgnoreCase))
+                    info.EnvironmentVariables.Remove(key);
+            }
             if (envKey != null) info.EnvironmentVariables[envKey] = envValue;
             string json;
             try
             {
                 using (Process child = Process.Start(info))
                 {
+                    child.StandardInput.Close();
                     var read = child.StandardOutput.ReadToEndAsync();
+                    var readErr = child.StandardError.ReadToEndAsync();
                     if (!read.Wait(timeout))
                     {
                         try { child.Kill(); }
@@ -261,6 +361,7 @@ namespace OmpUsageTray
                         return null;
                     }
                     json = read.Result;
+                    readErr.Wait(1000);
                 }
             }
             catch (System.ComponentModel.Win32Exception) { return null; }
@@ -271,6 +372,22 @@ namespace OmpUsageTray
             try { return serializer.DeserializeObject(json); }
             catch (ArgumentException) { return null; }
             catch (InvalidOperationException) { return null; }
+        }
+
+        static string FindOnPath(string fileName, string fallback)
+        {
+            string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+            foreach (string dir in pathEnv.Split(Path.PathSeparator))
+            {
+                if (string.IsNullOrWhiteSpace(dir)) continue;
+                try
+                {
+                    string candidate = Path.Combine(dir.Trim(), fileName);
+                    if (File.Exists(candidate)) return candidate;
+                }
+                catch (ArgumentException) { }
+            }
+            return File.Exists(fallback) ? fallback : null;
         }
 
         static object Get(object node, string key)
@@ -293,7 +410,7 @@ namespace OmpUsageTray
 
         static string Clean(string value)
         {
-            return Regex.Replace(value, "[\t\r\n]+", " ").Trim();
+            return Regex.Replace(value ?? "", "[\t\r\n]+", " ").Trim();
         }
 
         static long Round(double value)
@@ -301,49 +418,62 @@ namespace OmpUsageTray
             return (long)Math.Round(value, MidpointRounding.AwayFromZero);
         }
 
-        static string[] Style(string provider)
+        static long ParseIsoMs(string text)
         {
-            string[] known;
-            if (Providers.TryGetValue(provider, out known)) return known;
-            uint hash = 0;
-            foreach (char ch in provider) hash = unchecked(hash * 31 + ch);
-            string name = Regex.Replace(Regex.Replace(provider, "[-_]+", " "), @"\b\w", m => m.Value.ToUpperInvariant(), RegexOptions.ECMAScript);
-            return new[] { name, FallbackPalette[hash % (uint)FallbackPalette.Length] };
+            if (string.IsNullOrEmpty(text)) return 0;
+            DateTimeOffset dt;
+            return DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out dt)
+                ? dt.ToUnixTimeMilliseconds()
+                : 0;
         }
 
-        static double? UsedPercent(object limit)
+        static string WindowFromSeconds(long seconds)
         {
-            object amount = Get(limit, "amount");
-            double? fraction = Num(Get(amount, "usedFraction"));
-            if (fraction.HasValue) return fraction * 100;
-            double? used = Num(Get(amount, "used")), max = Num(Get(amount, "limit"));
-            if (used.HasValue && max > 0) return used / max * 100;
-            return null;
+            if (seconds <= 0) return "";
+            double ms = seconds * 1000.0;
+            if (ms % DayMs == 0) return (ms / DayMs).ToString(CultureInfo.InvariantCulture) + "d";
+            if (ms >= HourMs) return Round(ms / HourMs) + "h";
+            return Math.Max(1, Round(seconds / 60.0)) + "m";
         }
 
-        static string WindowLabel(object limit)
+        static object DecodeJwtPayload(string jwt, JavaScriptSerializer serializer)
         {
-            object window = Get(limit, "window");
-            double duration = Num(Get(window, "durationMs")) ?? 0;
-            if (duration != 0 && duration % DayMs == 0) return (duration / DayMs).ToString(CultureInfo.InvariantCulture) + "d";
-            if (duration >= HourMs) return Round(duration / HourMs) + "h";
-            return Str(Get(window, "id")) ?? Str(Get(Get(limit, "scope"), "windowId")) ?? "";
+            if (string.IsNullOrEmpty(jwt)) return null;
+            string[] parts = jwt.Split('.');
+            if (parts.Length < 2) return null;
+            string b64 = parts[1].Replace('-', '+').Replace('_', '/');
+            int rem = b64.Length % 4;
+            if (rem == 2) b64 += "==";
+            else if (rem == 3) b64 += "=";
+            else if (rem == 1) return null;
+            try
+            {
+                string json = Encoding.UTF8.GetString(Convert.FromBase64String(b64));
+                return serializer.DeserializeObject(json);
+            }
+            catch (FormatException) { return null; }
+            catch (ArgumentException) { return null; }
+            catch (InvalidOperationException) { return null; }
         }
 
-        /// <summary>Quota pool a limit belongs to: "Gemini", "Claude+GPT", "gpt-reserve"; "" when the label only restates the window.</summary>
-        static string PoolName(object limit)
+        static FeedGroup MakeGroup(string providerId, string account, List<Row> rows)
         {
-            string label = Regex.Replace(Str(Get(limit, "label")) ?? "", @"\(shared\)", "", RegexOptions.IgnoreCase);
-            label = Regex.Replace(label, @"\s*&\s*", "+").Trim();
-            string model = Str(Get(Get(limit, "scope"), "modelId"));
-            return Clean(model ?? (Regex.IsMatch(label, @"\b(hours?|days?|week(ly)?)\b", RegexOptions.IgnoreCase) ? "" : label));
+            if (rows == null || rows.Count == 0) return null;
+            string[] style = Providers[providerId];
+            return new FeedGroup { Name = style[0], Account = account ?? "", Color = style[1], Rows = rows };
         }
 
-        static List<Row> GeminiRows(object response)
+        static FeedGroup FetchAntigravity()
         {
-            var groups = Get(Get(Get(response, "command"), "data"), "groups") as object[];
+            string fallback = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"agy\bin\agy.exe");
+            string exe = FindOnPath("agy.exe", fallback);
+            if (exe == null) return null;
+            var serializer = NewSerializer();
+            object response = ReadJsonCommand(exe, "-p /usage --output-format json", 15000, serializer, "AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+            var data = Get(Get(response, "command"), "data");
+            var groups = Get(data, "groups") as object[];
             if (groups == null) return null;
-            List<Row> rows = null;
+            var rows = new List<Row>();
             foreach (object group in groups)
             {
                 var buckets = Get(group, "buckets") as object[];
@@ -356,75 +486,223 @@ namespace OmpUsageTray
                     if (Get(bucket, "disabled") as bool? == true) continue;
                     double? remaining = Num(Get(bucket, "remaining_fraction"));
                     if (!remaining.HasValue || remaining.Value < 0 || remaining.Value > 1) continue;
-                    DateTimeOffset reset;
-                    bool hasReset = DateTimeOffset.TryParse(Str(Get(bucket, "reset_time")), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out reset);
-                    if (rows == null) rows = new List<Row>(2);
                     rows.Add(new Row
                     {
                         Pool = "Gemini",
                         Window = weekly ? "7d" : "5h",
                         Pct = (1 - remaining.Value) * 100,
-                        ResetsAt = hasReset ? reset.ToUnixTimeMilliseconds() : 0,
+                        ResetsAt = ParseIsoMs(Str(Get(bucket, "reset_time"))),
                         Duration = weekly ? 7 * (long)DayMs : 5 * (long)HourMs,
                     });
                 }
             }
-            return rows;
+            return MakeGroup("google-antigravity", Str(Get(data, "email")) ?? "", rows);
         }
 
-        static string Serialize(object[] reports, List<Row> gemini, long now)
+        static void AddCodexRateLimit(List<Row> rows, object rateLimit, string pool, long now)
         {
-            long fetched = now;
-            foreach (object report in reports)
+            if (rateLimit == null) return;
+            foreach (string key in new[] { "primary_window", "secondary_window" })
             {
-                double? at = Num(Get(report, "fetchedAt"));
-                if (at.HasValue) fetched = Math.Min(fetched, Round(at.Value));
-            }
-            // "fetched" is the oldest report, shown as the data age.
-            var text = new StringBuilder();
-            text.Append("fetched\t").Append(fetched).Append('\n');
-            if (gemini != null)
-            {
-                string[] style = Style("google-antigravity");
-                AppendGroup(text, style[0], "", style[1], gemini.OrderBy(r => r.Duration));
-            }
-            var named = reports
-                .Select(r => new { Report = r, Limits = Get(r, "limits") as object[], Style = Style(Str(Get(r, "provider")) ?? "") })
-                .Where(p => p.Limits != null && p.Limits.Length > 0)
-                .OrderBy(p => p.Style[0], StringComparer.InvariantCulture);
-            var seenNames = new Dictionary<string, int>();
-            foreach (var p in named)
-            {
-                var rows = new List<Row>();
-                var seen = new HashSet<string>();
-                foreach (object limit in p.Limits)
+                object win = Get(rateLimit, key);
+                if (win == null) continue;
+                double? pct = Num(Get(win, "used_percent"));
+                if (!pct.HasValue) continue;
+                long seconds = Round(Num(Get(win, "limit_window_seconds")) ?? 0);
+                long resetAtSec = Round(Num(Get(win, "reset_at")) ?? 0);
+                long resetAfterSec = Round(Num(Get(win, "reset_after_seconds")) ?? 0);
+                long resetsAt = resetAtSec > 0 ? resetAtSec * 1000L : (resetAfterSec > 0 ? now + resetAfterSec * 1000L : 0);
+                string label = WindowFromSeconds(seconds);
+                if (label.Length == 0) label = key == "primary_window" ? "5h" : "7d";
+                rows.Add(new Row
                 {
-                    double? pct = UsedPercent(limit);
-                    if (!pct.HasValue) continue;
-                    object scope = Get(limit, "scope"), window = Get(limit, "window");
-                    // Antigravity reports one shared quota once per backend (Anthropic, OpenAI).
-                    if (!seen.Add((Str(Get(scope, "sharedGroup")) ?? Str(Get(limit, "id"))) + "\0" + (Str(Get(scope, "windowId")) ?? ""))) continue;
-                    rows.Add(new Row
-                    {
-                        Pool = PoolName(limit),
-                        Window = Clean(WindowLabel(limit)),
-                        Pct = pct.Value,
-                        ResetsAt = Round(Num(Get(window, "resetsAt")) ?? 0),
-                        Duration = Round(Num(Get(window, "durationMs")) ?? 0),
-                    });
+                    Pool = pool,
+                    Window = label,
+                    Pct = pct.Value,
+                    ResetsAt = resetsAt,
+                    Duration = seconds > 0 ? seconds * 1000L : 0,
+                });
+            }
+        }
+
+        static FeedGroup FetchCodex(long now)
+        {
+            var serializer = NewSerializer();
+            string codexHome = Environment.GetEnvironmentVariable("CODEX_HOME");
+            string authPath = !string.IsNullOrEmpty(codexHome)
+                ? Path.Combine(codexHome, "auth.json")
+                : Path.Combine(Home(), @".codex\auth.json");
+            object auth = ReadJsonFile(authPath, serializer);
+            if (auth == null) return null;
+            object tokens = Get(auth, "tokens");
+            string accessToken = Str(Get(tokens, "access_token"));
+            if (string.IsNullOrEmpty(accessToken)) return null;
+            object accessPayload = DecodeJwtPayload(accessToken, serializer);
+            double? expSec = Num(Get(accessPayload, "exp"));
+            if (expSec.HasValue && expSec.Value > 0 && expSec.Value * 1000.0 <= now) return null;
+
+            var headers = new Dictionary<string, string>
+            {
+                { "Authorization", "Bearer " + accessToken },
+                { "User-Agent", "codex-cli" },
+                { "Accept", "application/json" },
+            };
+            string accountId = Str(Get(tokens, "account_id"));
+            if (!string.IsNullOrEmpty(accountId)) headers["ChatGPT-Account-Id"] = accountId;
+
+            object resp = ReadJsonHttp("https://chatgpt.com/backend-api/wham/usage", "GET", headers, null, serializer);
+            if (resp == null) return null;
+
+            var rows = new List<Row>();
+            AddCodexRateLimit(rows, Get(resp, "rate_limit"), "", now);
+            AddCodexRateLimit(rows, Get(resp, "code_review_rate_limit"), "Code review", now);
+            var extras = Get(resp, "additional_rate_limits") as object[];
+            if (extras != null)
+            {
+                foreach (object extra in extras)
+                {
+                    string pool = Clean(Str(Get(extra, "limit_name")) ?? Str(Get(extra, "metered_feature")) ?? "");
+                    AddCodexRateLimit(rows, Get(extra, "rate_limit"), pool, now);
                 }
-                if (rows.Count == 0) continue;
-                // Keep each pool's windows together (Gemini 5h, Gemini 7d, Claude+GPT 5h, ...); the provider's
-                // own unnamed pool first, then pools in report order, shortest window first within a pool.
-                List<string> pools = rows.Select(r => r.Pool).Distinct().OrderBy(pool => pool != "").ToList();
-                // Several accounts of one provider: "Claude", "Claude 2", ...
-                string name = p.Style[0];
-                int index;
-                seenNames.TryGetValue(name, out index);
-                seenNames[name] = ++index;
-                string account = Str(Get(Get(p.Report, "metadata"), "email")) ?? "";
-                AppendGroup(text, index == 1 ? name : name + " " + index, account, p.Style[1],
-                    rows.OrderBy(r => pools.IndexOf(r.Pool)).ThenBy(r => r.Duration));
+            }
+            string email = Str(Get(resp, "email"));
+            if (string.IsNullOrEmpty(email))
+            {
+                object idPayload = DecodeJwtPayload(Str(Get(tokens, "id_token")), serializer);
+                email = Str(Get(idPayload, "email")) ?? "";
+            }
+            return MakeGroup("openai-codex", email, rows);
+        }
+
+        static FeedGroup FetchClaude(long now)
+        {
+            var serializer = NewSerializer();
+            string configDir = Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR");
+            string credPath = !string.IsNullOrEmpty(configDir)
+                ? Path.Combine(configDir, ".credentials.json")
+                : Path.Combine(Home(), @".claude\.credentials.json");
+            object creds = ReadJsonFile(credPath, serializer);
+            object oauth = Get(creds, "claudeAiOauth");
+            string accessToken = Str(Get(oauth, "accessToken"));
+            if (string.IsNullOrEmpty(accessToken)) return null;
+            double? expiresAt = Num(Get(oauth, "expiresAt"));
+            if (expiresAt.HasValue && expiresAt.Value <= now) return null;
+
+            var headers = new Dictionary<string, string>
+            {
+                { "Authorization", "Bearer " + accessToken },
+                { "anthropic-beta", "oauth-2025-04-20" },
+                { "User-Agent", "claude-code/2.1.0" },
+                { "Accept", "application/json" },
+            };
+            object resp = ReadJsonHttp("https://api.anthropic.com/api/oauth/usage", "GET", headers, null, serializer);
+            if (resp == null) return null;
+
+            var rows = new List<Row>();
+            var slots = new[]
+            {
+                new[] { "five_hour", "", "5h", (5 * (long)HourMs).ToString(CultureInfo.InvariantCulture) },
+                new[] { "seven_day", "", "7d", (7 * (long)DayMs).ToString(CultureInfo.InvariantCulture) },
+                new[] { "seven_day_opus", "Opus", "7d", (7 * (long)DayMs).ToString(CultureInfo.InvariantCulture) },
+                new[] { "seven_day_sonnet", "Sonnet", "7d", (7 * (long)DayMs).ToString(CultureInfo.InvariantCulture) },
+                new[] { "seven_day_oauth_apps", "OAuth apps", "7d", (7 * (long)DayMs).ToString(CultureInfo.InvariantCulture) },
+                new[] { "seven_day_cowork", "Cowork", "7d", (7 * (long)DayMs).ToString(CultureInfo.InvariantCulture) },
+            };
+            foreach (string[] slot in slots)
+            {
+                object item = Get(resp, slot[0]);
+                double? pct = Num(Get(item, "utilization"));
+                if (!pct.HasValue) continue;
+                rows.Add(new Row
+                {
+                    Pool = slot[1],
+                    Window = slot[2],
+                    Pct = pct.Value,
+                    ResetsAt = ParseIsoMs(Str(Get(item, "resets_at"))),
+                    Duration = long.Parse(slot[3], CultureInfo.InvariantCulture),
+                });
+            }
+            object claudeJson = ReadJsonFile(Path.Combine(Home(), ".claude.json"), serializer);
+            string email = Str(Get(Get(claudeJson, "oauthAccount"), "emailAddress")) ?? "";
+            return MakeGroup("anthropic", email, rows);
+        }
+
+        static FeedGroup FetchCopilot(long now)
+        {
+            var serializer = NewSerializer();
+            string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string home = Home();
+            string[] paths =
+            {
+                Path.Combine(localApp, @"github-copilot\apps.json"),
+                Path.Combine(localApp, @"github-copilot\hosts.json"),
+                Path.Combine(home, @".config\github-copilot\apps.json"),
+                Path.Combine(home, @".config\github-copilot\hosts.json"),
+            };
+            string token = null, user = "";
+            foreach (string path in paths)
+            {
+                var map = ReadJsonFile(path, serializer) as Dictionary<string, object>;
+                if (map == null) continue;
+                foreach (KeyValuePair<string, object> kv in map)
+                {
+                    string candidate = Str(Get(kv.Value, "oauth_token"));
+                    if (string.IsNullOrEmpty(candidate)) continue;
+                    token = candidate;
+                    user = Str(Get(kv.Value, "user")) ?? "";
+                    break;
+                }
+                if (token != null) break;
+            }
+            if (string.IsNullOrEmpty(token)) return null;
+
+            var headers = new Dictionary<string, string>
+            {
+                { "Authorization", "token " + token },
+                { "Accept", "application/json" },
+                { "User-Agent", "GithubCopilot/1.0" },
+            };
+            object resp = ReadJsonHttp("https://api.github.com/copilot_internal/user", "GET", headers, null, serializer);
+            if (resp == null) return null;
+
+            object snapshots = Get(resp, "quota_snapshots");
+            if (snapshots == null) return null;
+            long resetsAt = ParseIsoMs(Str(Get(resp, "quota_reset_date_utc")) ?? Str(Get(resp, "quota_reset_date")));
+            var rows = new List<Row>();
+            var kinds = new[]
+            {
+                new[] { "premium_interactions", "" },
+                new[] { "chat", "Chat" },
+                new[] { "completions", "Completions" },
+            };
+            foreach (string[] kind in kinds)
+            {
+                object snap = Get(snapshots, kind[0]);
+                if (snap == null || (Get(snap, "unlimited") as bool? == true)) continue;
+                double? remaining = Num(Get(snap, "percent_remaining"));
+                if (!remaining.HasValue) continue;
+                rows.Add(new Row
+                {
+                    Pool = kind[1],
+                    Window = "30d",
+                    Pct = Math.Max(0, Math.Min(100, 100 - remaining.Value)),
+                    ResetsAt = resetsAt,
+                    Duration = 30 * (long)DayMs,
+                });
+            }
+            string login = Str(Get(resp, "login")) ?? user;
+            return MakeGroup("github-copilot", login, rows);
+        }
+
+        static string Serialize(List<FeedGroup> groups, long now)
+        {
+            var text = new StringBuilder();
+            text.Append("fetched\t").Append(now).Append('\n');
+            foreach (FeedGroup group in groups.OrderBy(g => g.Name, StringComparer.InvariantCulture))
+            {
+                List<string> pools = group.Rows.Select(r => r.Pool).Distinct().OrderBy(pool => pool != "").ToList();
+                AppendGroup(text, group.Name, group.Account, group.Color,
+                    group.Rows.OrderBy(r => pools.IndexOf(r.Pool)).ThenBy(r => r.Duration));
             }
             return text.ToString();
         }
@@ -1034,7 +1312,7 @@ namespace OmpUsageTray
             {
                 var box = new Rectangle(Pad, HeaderH, Width - 2 * Pad, content);
                 FillRounded(g, box, F(10), CardFill, Color.Empty);
-                TextRenderer.DrawText(g, "Waiting for data from omp\u2026", bodyFont, Rectangle.Inflate(box, -CardPad, 0), Tertiary, Line);
+                TextRenderer.DrawText(g, "Waiting for quota data\u2026", bodyFont, Rectangle.Inflate(box, -CardPad, 0), Tertiary, Line);
             }
             for (int i = 0; i < snap.Groups.Count; i++)
             {
@@ -1046,8 +1324,8 @@ namespace OmpUsageTray
         void DrawHeader(Graphics g, long now)
         {
             int x = Pad + S(2), right = hits[0].X - S(10);
-            int titleW = Math.Min(TextRenderer.MeasureText(g, "omp usage", chromeFont, Size.Empty, TextFormatFlags.NoPadding).Width + S(2), right - x);
-            TextRenderer.DrawText(g, "omp usage", chromeFont, new Rectangle(x, S(8), titleW, S(28)), Secondary, Line);
+            int titleW = Math.Min(TextRenderer.MeasureText(g, "Usage", chromeFont, Size.Empty, TextFormatFlags.NoPadding).Width + S(2), right - x);
+            TextRenderer.DrawText(g, "Usage", chromeFont, new Rectangle(x, S(8), titleW, S(28)), Secondary, Line);
             if (snap.FetchedAt > 0)
                 TextRenderer.DrawText(g, "updated " + Fmt.Ago(now - snap.FetchedAt), smallFont, new Rectangle(x + titleW + S(8), S(8), right - x - titleW - S(8), S(28)), Tertiary, Line);
 
@@ -1279,6 +1557,7 @@ namespace OmpUsageTray
             percentFont = Fmt.Pick("Segoe UI Variable Text Semibold", "Segoe UI Semibold", 10 * scale, GraphicsUnit.Pixel);
             labelFont = Fmt.Pick("Segoe UI Variable Text", "Segoe UI", 11 * scale, GraphicsUnit.Pixel);
             measure = Graphics.FromImage(probe);
+            measure.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
         }
 
         int S(float px) { return (int)Math.Round(px * scale); }
@@ -1695,12 +1974,227 @@ namespace OmpUsageTray
         }
     }
 
+    sealed class QuotaHttpFeed : IDisposable
+    {
+        public const int DefaultPort = 47891;
+        const long DayMs = 86400000L;
+        readonly TcpListener listener;
+        volatile Snapshot current = new Snapshot();
+        volatile bool stopped;
+
+        public QuotaHttpFeed(int port)
+        {
+            try
+            {
+                listener = new TcpListener(IPAddress.Loopback, port);
+                listener.Start();
+                var thread = new Thread(AcceptLoop) { IsBackground = true };
+                thread.Start();
+            }
+            catch (SocketException)
+            {
+                listener = null;
+            }
+        }
+
+        public void SetSnapshot(Snapshot next)
+        {
+            current = next ?? new Snapshot();
+        }
+
+        void AcceptLoop()
+        {
+            while (!stopped)
+            {
+                TcpClient client;
+                try { client = listener.AcceptTcpClient(); }
+                catch (SocketException) { break; }
+                catch (ObjectDisposedException) { break; }
+                catch (InvalidOperationException) { break; }
+                ThreadPool.QueueUserWorkItem(_ => HandleClient(client));
+            }
+        }
+
+        void HandleClient(TcpClient client)
+        {
+            using (client)
+            {
+                try
+                {
+                    client.ReceiveTimeout = 2000;
+                    client.SendTimeout = 2000;
+                    using (NetworkStream stream = client.GetStream())
+                    {
+                        string path = ReadRequestPath(stream);
+                        if (path == null) return;
+                        int status;
+                        string body;
+                        if (string.Equals(path, "/t3/antigravity", StringComparison.OrdinalIgnoreCase))
+                        {
+                            status = 200;
+                            body = BuildJson(current, "Antigravity", Snapshot.Now());
+                        }
+                        else if (string.Equals(path, "/t3", StringComparison.OrdinalIgnoreCase) || path == "/")
+                        {
+                            status = 200;
+                            body = BuildJson(current, null, Snapshot.Now());
+                        }
+                        else
+                        {
+                            status = 404;
+                            body = "{\"error\":\"not_found\"}";
+                        }
+                        byte[] payload = new UTF8Encoding(false).GetBytes(body);
+                        string header = "HTTP/1.1 " + (status == 200 ? "200 OK" : "404 Not Found") + "\r\n"
+                            + "Content-Type: application/json; charset=utf-8\r\n"
+                            + "Content-Length: " + payload.Length.ToString(CultureInfo.InvariantCulture) + "\r\n"
+                            + "Cache-Control: no-store\r\n"
+                            + "Connection: close\r\n\r\n";
+                        byte[] head = Encoding.ASCII.GetBytes(header);
+                        stream.Write(head, 0, head.Length);
+                        stream.Write(payload, 0, payload.Length);
+                    }
+                }
+                catch (IOException) { }
+                catch (SocketException) { }
+                catch (ObjectDisposedException) { }
+            }
+        }
+
+        static string ReadRequestPath(NetworkStream stream)
+        {
+            var buf = new byte[4096];
+            int total = 0;
+            string text = "";
+            while (total < buf.Length)
+            {
+                int n = stream.Read(buf, total, buf.Length - total);
+                if (n <= 0) break;
+                total += n;
+                text = Encoding.ASCII.GetString(buf, 0, total);
+                if (text.IndexOf("\r\n\r\n", StringComparison.Ordinal) >= 0 || text.IndexOf("\n\n", StringComparison.Ordinal) >= 0)
+                    break;
+            }
+            if (total == 0) return null;
+            int eol = text.IndexOf('\n');
+            string line = (eol >= 0 ? text.Substring(0, eol) : text).TrimEnd('\r');
+            string[] parts = line.Split(' ');
+            if (parts.Length < 2) return null;
+            string raw = parts[1];
+            int q = raw.IndexOf('?');
+            return q >= 0 ? raw.Substring(0, q) : raw;
+        }
+
+        static string WindowKind(LimitRow row)
+        {
+            if (Fmt.IsShort(row)) return "session";
+            if (row.DurationMs == 7 * DayMs || string.Equals(row.Window, "7d", StringComparison.OrdinalIgnoreCase)) return "weekly";
+            if (row.DurationMs >= 28 * DayMs || string.Equals(row.Window, "30d", StringComparison.OrdinalIgnoreCase)) return "monthly";
+            return "other";
+        }
+
+        static string ProviderInstanceIdFor(string name)
+        {
+            int account;
+            string baseName = Brand.BaseName(name, out account);
+            if (string.Equals(baseName, "Antigravity", StringComparison.OrdinalIgnoreCase)) return "antigravity";
+            if (string.Equals(baseName, "Codex", StringComparison.OrdinalIgnoreCase)) return "codex";
+            if (string.Equals(baseName, "Claude", StringComparison.OrdinalIgnoreCase)) return "claudeAgent";
+            return null;
+        }
+
+        static string Slug(string text)
+        {
+            string s = Regex.Replace((text ?? "").ToLowerInvariant(), @"[^a-z0-9]+", "-").Trim('-');
+            return s.Length > 0 ? s : "limit";
+        }
+
+        static string SharedPool(List<LimitRow> rows)
+        {
+            string pool = null;
+            foreach (LimitRow row in rows)
+            {
+                string suffix = " " + row.Window;
+                if (string.IsNullOrEmpty(row.Label) || !row.Label.EndsWith(suffix, StringComparison.Ordinal)) return null;
+                string candidate = row.Label.Substring(0, row.Label.Length - suffix.Length).Trim();
+                if (candidate.Length == 0) return null;
+                if (pool == null) pool = candidate;
+                else if (!string.Equals(pool, candidate, StringComparison.Ordinal)) return null;
+            }
+            return pool;
+        }
+
+        public static string BuildJson(Snapshot snap, string onlyProvider, long now)
+        {
+            var accounts = new List<object>();
+            if (snap != null)
+            {
+                foreach (ProviderGroup group in snap.Groups)
+                {
+                    if (onlyProvider != null && !string.Equals(group.Name, onlyProvider, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    string sharedPool = onlyProvider != null && string.IsNullOrEmpty(group.Account) ? SharedPool(group.Rows) : null;
+                    var windows = new List<object>();
+                    foreach (LimitRow row in group.Rows)
+                    {
+                        string rawLabel = !string.IsNullOrEmpty(row.Label) ? row.Label : row.Window;
+                        string label = sharedPool != null && !string.IsNullOrEmpty(row.Window) ? row.Window : rawLabel;
+                        if (string.IsNullOrEmpty(label)) label = "Limit";
+                        double used = Math.Max(0, Math.Min(100, Math.Round(100.0 - row.RemainingPct(now), 2)));
+                        var win = new Dictionary<string, object>
+                        {
+                            { "id", Slug(group.Name + "-" + rawLabel) },
+                            { "kind", WindowKind(row) },
+                            { "label", label },
+                            { "usedPercent", used },
+                        };
+                        if (row.ResetsAt > 0)
+                        {
+                            string iso = DateTimeOffset.FromUnixTimeMilliseconds(row.ResetsAt).UtcDateTime
+                                .ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
+                            win["resetsAt"] = iso;
+                        }
+                        windows.Add(win);
+                    }
+                    if (windows.Count == 0) continue;
+                    string accountLabel = !string.IsNullOrEmpty(group.Account) ? group.Account : (sharedPool ?? group.Name);
+                    var account = new Dictionary<string, object>
+                    {
+                        { "id", Slug(group.Name) },
+                        { "label", accountLabel },
+                        { "windows", windows },
+                    };
+                    string instanceId = ProviderInstanceIdFor(group.Name);
+                    if (instanceId != null) account["providerInstanceId"] = instanceId;
+                    accounts.Add(account);
+                }
+            }
+            var serializer = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+            return serializer.Serialize(new Dictionary<string, object>
+            {
+                { "version", 1 },
+                { "accounts", accounts },
+            });
+        }
+
+        public void Dispose()
+        {
+            stopped = true;
+            if (listener != null)
+            {
+                try { listener.Stop(); }
+                catch (SocketException) { }
+            }
+        }
+    }
+
     sealed class TrayContext : ApplicationContext
     {
         readonly string dataFile;
         readonly NotifyIcon tray = new NotifyIcon();
         readonly UsagePopup popup = new UsagePopup();
         readonly TaskbarStrip strip;
+        readonly QuotaHttpFeed httpFeed;
         // Hidden tool window that owns the native context menu; never shown, so no taskbar button.
         readonly NativeWindow menuOwner = new NativeWindow();
         readonly string layoutFile;
@@ -1721,6 +2215,7 @@ namespace OmpUsageTray
             IntPtr forceHandle = popup.Handle; // the feed's worker thread marshals through it
 
             using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) strip = new TaskbarStrip(g.DpiX);
+            httpFeed = new QuotaHttpFeed(QuotaHttpFeed.DefaultPort);
             layoutFile = Path.Combine(root, "layout.txt");
             bool placeLeft = false;
             string display = null;
@@ -1921,6 +2416,7 @@ namespace OmpUsageTray
         void Show(Snapshot next)
         {
             snap = next;
+            httpFeed.SetSnapshot(next);
             popup.SetSnapshot(next);
             strip.SetSnapshot(next);
             UpdateIcon();
@@ -1948,7 +2444,7 @@ namespace OmpUsageTray
                 if (tip.Length > 0) tip.Append(" | ");
                 tip.Append(group.Name).Append(' ').Append(Fmt.Pct(group.MinRemaining(now)));
             }
-            string text = tip.Length > 0 ? tip.Append(" left").ToString() : "omp usage: waiting for data";
+            string text = tip.Length > 0 ? tip.Append(" left").ToString() : "Usage: waiting for data";
             if (text.Length > 63) text = text.Substring(0, 63); // NotifyIcon rejects longer text
             double left = 0, right = 0;
             if (tightestGroup != null)
@@ -1989,6 +2485,7 @@ namespace OmpUsageTray
             minute.Stop();
             trim.Stop();
             refresh.Stop();
+            httpFeed.Dispose();
             strip.Dispose();
             tray.Visible = false;
             tray.Dispose();
